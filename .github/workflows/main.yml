@@ -1,14 +1,37 @@
+name: Stage and deploy the site
 on:
   push:
-    branches:
-    - main
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      preview_atelier:
+        description: Preview the Atelier at the site root; manual runs never deploy
+        type: boolean
+        default: true
+
+concurrency:
+  group: site-${{ github.event_name == 'push' && 'production' || github.run_id }}
+  cancel-in-progress: false
+
 jobs:
   build_and_deploy:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      BUILD_ATELIER: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && vars.ATELIER_PUBLISH == 'true') || (github.event_name == 'workflow_dispatch' && inputs.preview_atelier) }}
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v3
-      - name: Setup Node.js environment
-        uses: actions/setup-node@v3.8.1
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
       - name: Clone and build qubit-simulator
         run: |
           cd static
@@ -23,21 +46,162 @@ jobs:
           cd ..
           rm -r qubit-simulator
           mv qubit-temp qubit-simulator
-      - name: Zola Build
-        run: | 
-          sudo snap install --edge zola
-          zola build
-      - name: Deploy
-        env: 
-          JUSTINWOODRING_WEBSITE_SSH_KEY: ${{ secrets.JUSTINWOODRING_USER_SSH_KEY }}
+      - name: Build the legacy routes with Zola
         run: |
-          mkdir keys
-          cd keys
-          echo "$JUSTINWOODRING_WEBSITE_SSH_KEY" > justinwoodring_website_ssh_key
-          chmod 600 justinwoodring_website_ssh_key
-          mkdir ~/.ssh
-          ssh-keyscan -t rsa justinwoodring.com >> ~/.ssh/known_hosts
-          cd ..
-          ssh -i ./keys/justinwoodring_website_ssh_key justinwoodring@justinwoodring.com 'bash < /home/justinwoodring/redeploy_justinwoodring_site.sh'
-          scp -i ./keys/justinwoodring_website_ssh_key -r public justinwoodring@justinwoodring.com:public/justinwoodring_site
-          echo "All Done"
+          # The site's feed uses Tera's slice filter; Zola 0.23 removed it.
+          archive="$RUNNER_TEMP/zola-v0.22.1-x86_64-unknown-linux-gnu.tar.gz"
+          curl --fail --silent --show-error --location \
+            https://github.com/getzola/zola/releases/download/v0.22.1/zola-v0.22.1-x86_64-unknown-linux-gnu.tar.gz \
+            --output "$archive"
+          echo "0ca09aa40376aaa9ddfb512ff9ad963262ef95edb0d0f2d5ec6961b6f5cf22ef  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" zola
+          "$RUNNER_TEMP/zola" build
+      - name: Check out Atelier
+        if: env.BUILD_ATELIER == 'true'
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ vars.ATELIER_REPOSITORY || 'JustinWoodring/atelier' }}
+          ref: ${{ vars.ATELIER_REF }}
+          token: ${{ secrets.ATELIER_READ_TOKEN || github.token }}
+          path: .atelier-build/atelier
+          persist-credentials: false
+      - name: Check out Dessendre
+        if: env.BUILD_ATELIER == 'true'
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ vars.DESSENDRE_REPOSITORY || 'JustinWoodring/dessendre' }}
+          ref: ${{ vars.DESSENDRE_REF }}
+          token: ${{ secrets.ATELIER_READ_TOKEN || github.token }}
+          path: .atelier-build/dessendre
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        if: env.BUILD_ATELIER == 'true'
+        with:
+          python-version: '3.12'
+      - name: Build and stage the Atelier at the root
+        if: env.BUILD_ATELIER == 'true'
+        working-directory: .atelier-build/atelier
+        env:
+          DESSENDRE: ${{ github.workspace }}/.atelier-build/dessendre
+          CXX: clang++-23
+        run: |
+          printf 'Atelier: `%s`\nDessendre: `%s`\n' \
+            "$(git rev-parse HEAD)" "$(git -C "$DESSENDRE" rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/llvm.asc >/dev/null
+          echo 'deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-23 fonts-liberation rsync
+          python -m pip install -r tools/requirements-publishing.txt -r "$DESSENDRE/tools/requirements.txt" numpy pillow pymupdf
+          git clone --depth 1 --branch 6.0.13 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          "$RUNNER_TEMP/emsdk/emsdk" install 6.0.13
+          "$RUNNER_TEMP/emsdk/emsdk" activate 6.0.13
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          ./build.sh
+
+          # build.sh verifies the standalone site. Fill in only paths it doesn't publish.
+          site="$GITHUB_WORKSPACE/public"
+          rsync -a --ignore-existing "$site/" .build/site/
+          mkdir -p .build/site/atelier
+          cat > .build/site/atelier/index.html <<'HTML'
+          <!doctype html>
+          <html lang="en">
+          <meta charset="utf-8">
+          <title>The Atelier has moved</title>
+          <link rel="canonical" href="https://justinwoodring.com/">
+          <meta http-equiv="refresh" content="0; url=/">
+          <p><a href="/">Continue to the Atelier</a></p>
+          </html>
+          HTML
+          mv "$site" "$GITHUB_WORKSPACE/.atelier-build/legacy"
+          mv .build/site "$site"
+      - name: Verify the full staged site
+        run: |
+          for file in index.html 404.html atom.xml robots.txt sitemap.xml \
+            blog/index.html now/index.html research/index.html tags/index.html workshop/index.html \
+            .well-known/security.txt assets/pgp.asc resume.pdf qubit-simulator/index.html \
+            qubit-simulator/assets/qubit-icon.png; do
+            test -s "public/$file" || { echo "::error::Missing public/$file"; exit 1; }
+          done
+          if [[ "$BUILD_ATELIER" == true ]]; then
+            grep -qF 'window.DessendreBundle = ' public/index.html
+            for file in index.js index.wasm index.data atelier-content.json portfolio/index.html atelier/index.html; do
+              test -s "public/$file" || { echo "::error::Missing public/$file"; exit 1; }
+            done
+          fi
+      - name: Upload full site preview
+        if: github.event_name != 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: site-preview
+          path: public/
+          include-hidden-files: true
+          if-no-files-found: error
+      - name: Deploy the staged site over SSH
+        if: github.event_name == 'push'
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.JUSTINWOODRING_USER_SSH_KEY }}
+        run: |
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+          umask 077
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$ssh_dir/key"
+          unset DEPLOY_SSH_KEY
+          ssh-keyscan -T 10 -t rsa justinwoodring.com > "$ssh_dir/known_hosts"
+
+          activate_release() {
+            set -eu
+            parent="$HOME/public/justinwoodring_site"
+            # The old scp command could nest public/ under its destination.
+            if [[ -s "$parent/index.html" && ! -e "$parent/public/index.html" ]]; then
+              live="$parent"
+            elif [[ ! -e "$parent/index.html" && -s "$parent/public/index.html" ]]; then
+              live="$parent/public"
+            else
+              echo "Cannot identify a single existing site root under $parent; leaving it untouched." >&2
+              exit 1
+            fi
+            if [[ -L "$parent" || -L "$live" ]]; then
+              echo "The site root is a symlink; leaving it untouched." >&2
+              exit 1
+            fi
+            stage=$(mktemp -d "$HOME/public/.justinwoodring-stage.XXXXXX")
+            next="$stage/site"
+            previous="$stage/previous"
+            cleanup() {
+              status=$?
+              if [[ "$status" -ne 0 && -d "$previous" ]]; then
+                if [[ -e "$live" || -L "$live" ]] || ! mv -T -- "$previous" "$live"; then
+                  echo "Retained the previous release at $previous; restore it to $live." >&2
+                  return 1
+                fi
+              fi
+              rm -rf -- "$stage"
+            }
+            trap cleanup EXIT
+            trap 'exit 1' HUP INT TERM
+            mkdir "$next"
+            tar -xf - -C "$next"
+            test -s "$next/index.html"
+            test -s "$next/qubit-simulator/index.html"
+            chmod --reference="$live" "$next"
+            mv -T -- "$live" "$previous"
+            mv -T -- "$next" "$live"
+          }
+
+          # Send the fully built tree, including dotfiles. The host unpacks it
+          # beside the existing release before changing the served directory.
+          remote_script="$(declare -f activate_release); activate_release"
+          tar -C public -cf - . | ssh -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o ConnectTimeout=15 -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$ssh_dir/known_hosts" -i "$ssh_dir/key" \
+            justinwoodring@justinwoodring.com "bash -c '${remote_script//\'/\'\\\'\'}'"
+      - name: Verify the public Atelier
+        if: github.event_name == 'push' && env.BUILD_ATELIER == 'true'
+        run: |
+          site=https://justinwoodring.com
+          curl -fsSL --retry 4 --retry-all-errors --max-time 12 "$site/?release=$GITHUB_SHA" -o "$RUNNER_TEMP/live-atelier.html"
+          grep -qF 'window.DessendreBundle = ' "$RUNNER_TEMP/live-atelier.html"
+          curl -fsSIL --retry 2 --max-time 12 "$site/index.wasm" | grep -qi '^content-type: application/wasm'
+          for route in portfolio/ blog/dessendre/ atelier/ qubit-simulator/; do
+            curl -fsSL --retry 2 --max-time 12 "$site/$route" -o /dev/null
+          done
